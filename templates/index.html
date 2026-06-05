@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Miso TTS Web</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <section class="workspace" aria-labelledby="page-title">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">Miso TTS 8B</p>
+            <h1 id="page-title">Voice generation</h1>
+          </div>
+          <dl class="runtime">
+            <div>
+              <dt>Device</dt>
+              <dd>{{ device }}</dd>
+            </div>
+            <div>
+              <dt>Model</dt>
+              <dd>{{ model_source }}</dd>
+            </div>
+          </dl>
+        </header>
+
+        {% if error %}
+          <div class="alert alert-danger" role="alert">{{ error }}</div>
+        {% endif %}
+
+        {% if notice %}
+          <div class="alert alert-success" role="status">{{ notice }}</div>
+        {% endif %}
+
+        <div id="clientAlert" class="alert alert-info hidden" role="alert" aria-live="assertive"></div>
+
+        <form class="panel" action="{{ url_for('generate') }}" method="post" enctype="multipart/form-data" novalidate data-generate-form>
+          <div class="grid">
+            <label class="field">
+              <span>Text file</span>
+              <input type="file" name="text_file" accept=".txt,text/plain" required data-text-file>
+            </label>
+
+            <label class="field">
+              <span>Reference audio</span>
+              <input type="file" name="audio_file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.opus" required data-audio-file>
+            </label>
+          </div>
+
+          <label class="field transcript">
+            <span>Reference transcript</span>
+            <textarea name="prompt_transcript" rows="4" spellcheck="true"></textarea>
+          </label>
+
+          <div class="controls">
+            <label class="field compact">
+              <span>Max seconds</span>
+              <input type="number" name="max_seconds" min="1" max="90" step="1" value="20">
+            </label>
+            <label class="field compact">
+              <span>Temperature</span>
+              <input type="number" name="temperature" min="0.1" max="2" step="0.1" value="0.9">
+            </label>
+            <label class="field compact">
+              <span>Top K</span>
+              <input type="number" name="topk" min="1" max="500" step="1" value="50">
+            </label>
+            <label class="field compact">
+              <span>Speaker</span>
+              <input type="number" name="speaker" min="0" max="9" step="1" value="0">
+            </label>
+          </div>
+
+          <div class="actions">
+            <button type="submit" data-submit-button>
+              <span class="button-label">Generate audio</span>
+              <span class="button-loading" aria-hidden="true">
+                <span class="spinner"></span>
+                Generating
+              </span>
+            </button>
+          </div>
+        </form>
+
+        <section class="result {% if not result_url %}hidden{% endif %}" aria-label="Generated audio" data-result-panel>
+            <div>
+              <h2 data-result-name>{{ result_name or "generated.wav" }}</h2>
+              <audio controls {% if result_url %}src="{{ result_url }}"{% endif %} data-result-audio></audio>
+            </div>
+            <a class="download" href="{{ result_url or "#" }}" download data-result-download>Download WAV</a>
+          </section>
+      </section>
+    </main>
+
+    <dialog class="status-dialog" id="statusDialog" aria-labelledby="statusTitle">
+      <div class="dialog-body">
+        <span class="dialog-spinner" aria-hidden="true"></span>
+        <div class="dialog-content">
+          <h2 id="statusTitle">Generating audio</h2>
+          <p id="statusMessage">Loading the model and processing your files. This can take a while on CPU.</p>
+          <div class="status-meta">
+            <span>Stage: <strong id="statusStage">Waiting</strong></span>
+            <span>Elapsed: <strong id="statusElapsed">0s</strong></span>
+          </div>
+          <ol class="status-steps" id="statusSteps" aria-label="Generation stages">
+            <li data-step="queued">Queued</li>
+            <li data-step="loading_model">Model load or download</li>
+            <li data-step="loading_audio">Reference audio</li>
+            <li data-step="generating_audio">Generate waveform</li>
+            <li data-step="saving_output">Save WAV</li>
+            <li data-step="complete">Done</li>
+          </ol>
+          <p class="dialog-hint" id="statusHint">First run downloads a 32.8 GB checkpoint. The terminal shows exact Hugging Face download progress.</p>
+          <pre class="debug-log" id="statusDebug" aria-label="Recent debug log"></pre>
+        </div>
+      </div>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" class="secondary" data-dialog-close>Close</button>
+      </form>
+    </dialog>
+  </body>
+</html>

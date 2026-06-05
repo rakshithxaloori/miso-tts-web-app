@@ -45,6 +45,17 @@ uv sync --python 3.10
 source .venv/bin/activate
 ```
 
+Before the first run, make sure this machine can read the gated Llama tokenizer
+used by the inference code. Open
+[meta-llama/Llama-3.2-1B](https://huggingface.co/meta-llama/Llama-3.2-1B),
+request or accept access with your Hugging Face account, then authenticate the
+local environment:
+
+```bash
+huggingface-cli login
+huggingface-cli download meta-llama/Llama-3.2-1B config.json
+```
+
 Then run the example conversation. By default, `run_misotts.py` loads the public
 model from [MisoLabs/MisoTTS](https://huggingface.co/MisoLabs/MisoTTS) and
 downloads it into the Hugging Face cache if it is not already present on your
@@ -63,6 +74,88 @@ python3.10 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 python run_misotts.py
+```
+
+---
+
+## Web App
+
+This repo also includes a local Flask app for generating audio from a text file
+and a reference audio file.
+
+```bash
+git clone https://github.com/MisoLabsAI/MisoTTS.git
+cd MisoTTS
+python3.10 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+python web_app.py
+```
+
+Open [http://127.0.0.1:7860](http://127.0.0.1:7860), choose a `.txt` file,
+choose a reference audio file, and submit the form. The generated WAV is saved
+under `output_web/` and shown in the page after generation completes.
+Compressed reference formats such as `.m4a` and `.mp3` require an `ffmpeg`
+binary on your `PATH`; WAV files can be read directly by `torchaudio`.
+
+The reference transcript field is optional, but voice-prompted generation works
+best when it contains the exact words spoken in the reference audio. The target
+text comes from the uploaded `.txt` file.
+
+Useful environment variables:
+
+```bash
+MISO_TTS_8B_MODEL=/path/to/local/model-or-hf-repo-id
+MISO_TTS_LLAMA_TOKENIZER=/path/to/local/llama-tokenizer-or-hf-repo-id
+MISO_TTS_DEVICE=cpu
+MISO_TTS_OUTPUT_DIR=/path/to/output_web
+MISO_TTS_MAX_UPLOAD_MB=512
+FLASK_RUN_PORT=7860
+```
+
+The first generation downloads the Miso TTS weights from Hugging Face unless
+`MISO_TTS_8B_MODEL` points to a local checkpoint. It also downloads the Mimi
+audio tokenizer, the Llama tokenizer, and the SilentCipher watermarking model.
+The default Llama tokenizer source is the gated
+[meta-llama/Llama-3.2-1B](https://huggingface.co/meta-llama/Llama-3.2-1B)
+repo, so the same Hugging Face access and local login from the quickstart are
+required for the web app. Miso TTS 8B is large; CUDA with enough VRAM is
+recommended for practical use.
+
+### Uninstall
+
+Stop the Flask server with `Ctrl-C`, then remove the local virtual environment
+and generated files:
+
+```bash
+deactivate 2>/dev/null || true
+rm -rf .venv output_web
+```
+
+To remove the downloaded model and related Hugging Face cache entries:
+
+```bash
+HF_CACHE="${HF_HOME:-$HOME/.cache/huggingface}/hub"
+rm -rf "$HF_CACHE/models--MisoLabs--MisoTTS"
+rm -rf "$HF_CACHE/models--sony--silentcipher"
+rm -rf "$HF_CACHE/models--kyutai--moshiko-pytorch-bf16"
+rm -rf "$HF_CACHE/models--meta-llama--Llama-3.2-1B"
+```
+
+Optional cleanup for package/download caches:
+
+```bash
+rm -rf "$HOME/Library/Caches/pip" "$HOME/.cache/pip"
+rm -rf "${HF_HOME:-$HOME/.cache/huggingface}/assets"
+```
+
+To remove the cloned repository itself, go to its parent directory and delete
+the clone directory. Replace `MisoTTS` with the directory name you used, such as
+`miso-tts`:
+
+```bash
+cd ..
+rm -rf MisoTTS
 ```
 
 ---
@@ -193,6 +286,14 @@ cached copy.
 The first run also downloads the SilentCipher watermarking model from
 `sony/silentcipher`. If that separate download times out, rerun the command; the
 Hugging Face cache resumes from files that already completed.
+
+The text tokenizer is loaded from the gated
+[meta-llama/Llama-3.2-1B](https://huggingface.co/meta-llama/Llama-3.2-1B)
+repository. If you see a 401 or "Cannot access gated repo" error for
+`config.json`, accept access on Hugging Face with the same account used by your
+token, then rerun `huggingface-cli login`. To use an already-downloaded
+compatible tokenizer instead, set `MISO_TTS_LLAMA_TOKENIZER` to that local
+directory.
 
 ---
 

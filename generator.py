@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 import os
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "60")
 os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
@@ -8,6 +8,7 @@ os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 import torch
 import torchaudio
 from huggingface_hub import hf_hub_download
+from huggingface_hub.errors import GatedRepoError
 from models import MISO_TTS_8B_CONFIG, Model, ModelArgs
 from moshi_compat import patch_bitsandbytes_import_for_unquantized_layers
 from moshi.models import loaders
@@ -16,6 +17,10 @@ from transformers import AutoTokenizer
 from watermarking import MISO_TTS_WATERMARK, load_watermarker, watermark
 
 DEFAULT_MISO_TTS_REPO_ID = "MisoLabs/MisoTTS"
+DEFAULT_LLAMA_TOKENIZER_REPO_ID = "meta-llama/Llama-3.2-1B"
+LLAMA_TOKENIZER_ENV_VAR = "MISO_TTS_LLAMA_TOKENIZER"
+MAX_SEQUENCE_LEN = 2048
+MAX_TRUNCATED_TARGET_TOKENS_WHEN_CONTEXT_OVERFLOWS = 256
 patch_bitsandbytes_import_for_unquantized_layers()
 
 
@@ -27,12 +32,39 @@ class Segment:
     audio: torch.Tensor
 
 
-def load_llama3_tokenizer():
+def _looks_like_gated_tokenizer_error(exc: BaseException) -> bool:
+    if isinstance(exc, GatedRepoError):
+        return True
+    message = str(exc).lower()
+    return "gated repo" in message or "cannot access gated repo" in message
+
+
+def _llama_tokenizer_access_message(tokenizer_name: str) -> str:
+    return (
+        f"Cannot load the Llama tokenizer from {tokenizer_name}. "
+        f"The default tokenizer repo, {DEFAULT_LLAMA_TOKENIZER_REPO_ID}, is gated. "
+        "Open https://huggingface.co/meta-llama/Llama-3.2-1B, request or accept access "
+        "with your Hugging Face account, then authenticate this machine with "
+        "`huggingface-cli login`. You can also export `HF_TOKEN` or set "
+        f"`{LLAMA_TOKENIZER_ENV_VAR}` to a local compatible tokenizer directory."
+    )
+
+
+def load_llama3_tokenizer(tokenizer_name: Optional[str] = None):
     """
     https://github.com/huggingface/transformers/issues/22794#issuecomment-2092623992
     """
-    tokenizer_name = "meta-llama/Llama-3.2-1B"
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    tokenizer_name = tokenizer_name or os.environ.get(
+        LLAMA_TOKENIZER_ENV_VAR,
+        DEFAULT_LLAMA_TOKENIZER_REPO_ID,
+    )
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    except Exception as exc:
+        if _looks_like_gated_tokenizer_error(exc):
+            raise RuntimeError(_llama_tokenizer_access_message(tokenizer_name)) from exc
+        raise
+
     bos = tokenizer.bos_token
     eos = tokenizer.eos_token
     tokenizer._tokenizer.post_processor = TemplateProcessing(
@@ -65,21 +97,101 @@ class Generator:
 
         self.sample_rate = mimi.sample_rate
         self.device = device
+        self.last_input_cap_message: Optional[str] = None
 
-    def _tokenize_text_segment(self, text: str, speaker: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        frame_tokens = []
-        frame_masks = []
+    def _encode_text_segment(self, text: str, speaker: int) -> List[int]:
+        return self._text_tokenizer.encode(f"[{speaker}] {text.lstrip()}")
 
-        text_tokens = self._text_tokenizer.encode(f"[{speaker}] {text.lstrip()}")
+    def _tokens_to_text_frame(self, text_tokens: List[int]) -> Tuple[torch.Tensor, torch.Tensor]:
         text_frame = torch.zeros(len(text_tokens), self._frame_size).long()
         text_frame_mask = torch.zeros(len(text_tokens), self._frame_size).bool()
-        text_frame[:, -1] = torch.tensor(text_tokens)
-        text_frame_mask[:, -1] = True
+        if text_tokens:
+            text_frame[:, -1] = torch.tensor(text_tokens)
+            text_frame_mask[:, -1] = True
 
-        frame_tokens.append(text_frame.to(self.device))
-        frame_masks.append(text_frame_mask.to(self.device))
+        return text_frame.to(self.device), text_frame_mask.to(self.device)
 
-        return torch.cat(frame_tokens, dim=0), torch.cat(frame_masks, dim=0)
+    def _tokenize_text_segment(self, text: str, speaker: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self._tokens_to_text_frame(self._encode_text_segment(text, speaker))
+
+    def _cap_text_token_ids(self, token_ids: List[int], max_tokens: int) -> Tuple[List[int], bool]:
+        if len(token_ids) <= max_tokens:
+            return token_ids, False
+        if max_tokens <= 0:
+            return [], True
+
+        capped = list(token_ids[:max_tokens])
+        eos_token_id = getattr(self._text_tokenizer, "eos_token_id", None)
+        if eos_token_id is not None and len(capped) > 1:
+            capped[-1] = int(eos_token_id)
+        return capped, True
+
+    def _cap_context_frames(
+        self,
+        context_tokens: List[torch.Tensor],
+        context_masks: List[torch.Tensor],
+        max_frames: int,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        if max_frames <= 0:
+            return [], []
+
+        kept_tokens = []
+        kept_masks = []
+        remaining = max_frames
+        for segment_tokens, segment_masks in reversed(list(zip(context_tokens, context_masks))):
+            if remaining <= 0:
+                break
+            segment_len = segment_tokens.size(0)
+            if segment_len <= remaining:
+                kept_tokens.insert(0, segment_tokens)
+                kept_masks.insert(0, segment_masks)
+                remaining -= segment_len
+                continue
+
+            kept_tokens.insert(0, segment_tokens[-remaining:])
+            kept_masks.insert(0, segment_masks[-remaining:])
+            break
+
+        return kept_tokens, kept_masks
+
+    def _fit_prompt_inputs(
+        self,
+        context_tokens: List[torch.Tensor],
+        context_masks: List[torch.Tensor],
+        gen_text_token_ids: List[int],
+        max_context_len: int,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[int], List[str]]:
+        prompt_budget = max(1, max_context_len - 1)
+        context_len = sum(tokens.size(0) for tokens in context_tokens)
+        original_text_len = len(gen_text_token_ids)
+        target_budget = prompt_budget - context_len
+        cap_messages = []
+
+        if target_budget <= 0:
+            target_budget = min(
+                original_text_len,
+                max(
+                    1,
+                    min(MAX_TRUNCATED_TARGET_TOKENS_WHEN_CONTEXT_OVERFLOWS, prompt_budget // 2),
+                ),
+            )
+            context_budget = prompt_budget - target_budget
+            if context_len > context_budget:
+                context_tokens, context_masks = self._cap_context_frames(
+                    context_tokens,
+                    context_masks,
+                    context_budget,
+                )
+                cap_messages.append(f"reference context from {context_len} to {context_budget} tokens")
+
+        capped_text_token_ids, text_was_capped = self._cap_text_token_ids(
+            gen_text_token_ids,
+            target_budget,
+        )
+        if text_was_capped:
+            cap_messages.append(f"target text from {original_text_len} to {len(capped_text_token_ids)} tokens")
+
+        return context_tokens, context_masks, capped_text_token_ids, cap_messages
 
     def _tokenize_audio(self, audio: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         assert audio.ndim == 1, "Audio must be single channel"
@@ -123,34 +235,62 @@ class Generator:
         max_audio_length_ms: float = 90_000,
         temperature: float = 0.9,
         topk: int = 50,
+        input_adjustment_callback: Optional[Callable[[str], None]] = None,
     ) -> torch.Tensor:
         self._model.reset_caches()
+        self.last_input_cap_message = None
 
-        max_generation_len = int(max_audio_length_ms / 80)
+        requested_generation_len = max(1, int(max_audio_length_ms / 80))
+        max_generation_len = min(requested_generation_len, MAX_SEQUENCE_LEN - 2)
+        max_context_len = MAX_SEQUENCE_LEN - max_generation_len
+        input_cap_messages = []
+        if max_generation_len != requested_generation_len:
+            input_cap_messages.append(
+                f"generation length from {requested_generation_len} to {max_generation_len} frames"
+            )
+
         tokens, tokens_mask = [], []
         for segment in context:
             segment_tokens, segment_tokens_mask = self._tokenize_segment(segment)
             tokens.append(segment_tokens)
             tokens_mask.append(segment_tokens_mask)
 
-        gen_segment_tokens, gen_segment_tokens_mask = self._tokenize_text_segment(text, speaker)
+        gen_text_token_ids = self._encode_text_segment(text, speaker)
+        tokens, tokens_mask, gen_text_token_ids, prompt_cap_messages = self._fit_prompt_inputs(
+            tokens,
+            tokens_mask,
+            gen_text_token_ids,
+            max_context_len,
+        )
+        input_cap_messages.extend(prompt_cap_messages)
+
+        gen_segment_tokens, gen_segment_tokens_mask = self._tokens_to_text_frame(gen_text_token_ids)
         tokens.append(gen_segment_tokens)
         tokens_mask.append(gen_segment_tokens_mask)
 
         prompt_tokens = torch.cat(tokens, dim=0).long().to(self.device)
         prompt_tokens_mask = torch.cat(tokens_mask, dim=0).bool().to(self.device)
 
+        if prompt_tokens.size(0) >= max_context_len:
+            keep_len = max(1, max_context_len - 1)
+            original_prompt_len = prompt_tokens.size(0)
+            prompt_tokens = prompt_tokens[-keep_len:]
+            prompt_tokens_mask = prompt_tokens_mask[-keep_len:]
+            input_cap_messages.append(f"combined prompt from {original_prompt_len} to {keep_len} tokens")
+
+        if input_cap_messages:
+            self.last_input_cap_message = (
+                f"Input was capped to stay below the {max_context_len}-token prompt limit: "
+                + "; ".join(input_cap_messages)
+                + "."
+            )
+            if input_adjustment_callback is not None:
+                input_adjustment_callback(self.last_input_cap_message)
+
         samples = []
         curr_tokens = prompt_tokens.unsqueeze(0)
         curr_tokens_mask = prompt_tokens_mask.unsqueeze(0)
         curr_pos = torch.arange(0, prompt_tokens.size(0)).unsqueeze(0).long().to(self.device)
-
-        max_seq_len = 2048
-        max_context_len = max_seq_len - max_generation_len
-        if curr_tokens.size(1) >= max_context_len:
-            raise ValueError(
-                f"Inputs too long, must be below max_seq_len - max_generation_len: {max_context_len}"
-            )
 
         for _ in range(max_generation_len):
             sample = self._model.generate_frame(curr_tokens, curr_tokens_mask, curr_pos, temperature, topk)
