@@ -7,6 +7,7 @@
 | 2026-06-04 | self | Reused a `const snapshot` name in the persistent browser session and the check failed before running. | Use fresh names or `var` for one-off browser verification variables in persistent sessions. |
 | 2026-06-04 | self | Required file inputs would trigger native browser validation before the custom submit dialog. | Add `novalidate` when custom form validation/dialog states should own the UX. |
 | 2026-06-04 | self | `.result` display rules overrode `.hidden`, so the output panel could show before any result existed. | Make generic hidden utility win with `display: none !important` or place it after component display rules. |
+| 2026-06-05 | self | Tried to update Git remote/branch inside the managed sandbox and `.git` writes failed with `Operation not permitted`. | Git metadata writes in this workspace need escalation; run them sequentially, not in parallel. |
 
 ## User Preferences
 - User asked to use a Python venv and document uninstall instructions, including model removal.
@@ -29,3 +30,4 @@
 - Runtime downloads can include `MisoLabs/MisoTTS`, `sony/silentcipher`, `kyutai/moshiko-pytorch-bf16`, and `meta-llama/Llama-3.2-1B`.
 - First Miso model download is `model.safetensors` around 32.8 GB; a prior run was normal download progress, not a generation hang.
 - The local `.venv/bin/huggingface-cli whoami` currently reports `Not logged in`; Llama tokenizer access needs a Hugging Face token for an account accepted on `meta-llama/Llama-3.2-1B`.
+- As of 2026-06-05, the intended GitHub remote for this workspace is `git@github.com:rakshithxaloori/miso-tts-web-app.git`; the inherited upstream remote was `MisoLabsAI/MisoTTS` and caused 403s for the user.
